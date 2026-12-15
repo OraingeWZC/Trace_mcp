@@ -508,15 +508,15 @@ class NormalDataFetcher:
         logger.info(f"\n✅ [Trace] 已保存 {valid_trace_count} 条纯净 Trace ({total_spans} Spans) 至 {csv_path}")
 
     def run(self):
-        # s_ts, e_ts = self.determine_time_window()
+        s_ts, e_ts = self.determine_time_window()
 
-        custom_start = "2026-02-10 20:00:00" 
-        custom_end = "2026-02-10 23:59:59"
-        s_ts = int(datetime.strptime(custom_start, "%Y-%m-%d %H:%M:%S").timestamp())
-        e_ts = int(datetime.strptime(custom_end, "%Y-%m-%d %H:%M:%S").timestamp())
+        # custom_start = "2026-02-10 20:00:00" 
+        # custom_end = "2026-02-10 23:59:59"
+        # s_ts = int(datetime.strptime(custom_start, "%Y-%m-%d %H:%M:%S").timestamp())
+        # e_ts = int(datetime.strptime(custom_end, "%Y-%m-%d %H:%M:%S").timestamp())
 
         # 获取指标时，额外多往前拉 3 分钟
-        # self.fetch_metrics(s_ts - 180, e_ts)
+        self.fetch_metrics(s_ts - 180, e_ts)
         self.fetch_traces(s_ts, e_ts)
 
 if __name__ == "__main__":

@@ -16,3 +16,19 @@ app/data/tianchi/data/*
 app/tools/tracezly_rca/processed/*
 app/tools/tracezly_rca/tianchi/*
 app/data/tianchi/scripts/sts_metric_query_template.py
+
+# Secrets & local tool configs (public repo safety)
+**/.env
+**/.env.*
+**/.claude/
+
+# Local private data, ground truth & experimental scratch outside core tools
+app/data/data/
+app/data/rca/
+测试方案_阿里环境_SPL数据_6任务.md
+
+# Model checkpoints & large serialized artifacts
+*.pt
+*.pth
+*.ckpt
+

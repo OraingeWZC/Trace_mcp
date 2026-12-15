@@ -1,5 +1,6 @@
 from typing import Dict, Any, Optional
 import os
+import pickle
 import numpy as np
 import pandas as pd
 
@@ -57,9 +58,39 @@ def _find_infra_path(processed_dir: str) -> Optional[str]:
 
 
 def load_host_infra_index(processed_dir: str) -> Optional[Dict[str, Dict[str, Any]]]:
-    """Load infra CSV and build an index: host_name -> { 'timeMs': ndarray[int64], 'metrics': {metric: ndarray[float64]} }.
+    """Load prebuilt host_infra_index.pkl or infra CSV and build an index:
+    host_name -> { 'timeMs': ndarray[int64], 'metrics': {metric: ndarray[float64]} }.
     Returns None if file not found or failed to parse.
     """
+    # 0) Prefer prebuilt PKL index if present (much faster than CSV)
+    try:
+        pkl_name = 'host_infra_index.pkl'
+        pkl_candidates = [
+            os.path.join(processed_dir, pkl_name),
+            os.path.join(processed_dir, 'infra', pkl_name),
+        ]
+        curr = processed_dir
+        for _ in range(5):
+            curr = os.path.dirname(curr)
+            if not curr or curr == os.path.sep:
+                break
+            pkl_candidates.append(os.path.join(curr, pkl_name))
+            pkl_candidates.append(os.path.join(curr, 'infra', pkl_name))
+        pkl_candidates.append(os.path.join(os.getcwd(), 'dataset', pkl_name))
+        pkl_candidates.append(os.path.join(os.getcwd(), pkl_name))
+
+        for pkl_path in pkl_candidates:
+            if not os.path.isfile(pkl_path):
+                continue
+            with open(pkl_path, 'rb') as f:
+                obj = pickle.load(f)
+            if isinstance(obj, dict) and obj:
+                any_val = next(iter(obj.values()))
+                if isinstance(any_val, dict) and ('timeMs' in any_val) and ('metrics' in any_val):
+                    return obj
+    except Exception:
+        pass
+
     path = _find_infra_path(processed_dir)
     if not path or not os.path.isfile(path):
         return None
@@ -68,26 +99,46 @@ def load_host_infra_index(processed_dir: str) -> Optional[Dict[str, Dict[str, An
     except Exception:
         return None
 
-    # Ensure required columns exist
-    if 'timeMs' not in df.columns or 'kubernetes_node' not in df.columns:
-        return None
-    # Add missing metrics with NaN if absent
-    for m in INFRA_METRICS:
-        if m not in df.columns:
-            df[m] = np.nan
-    df = df[['timeMs', 'kubernetes_node'] + INFRA_METRICS].copy()
-    df = df.dropna(subset=['timeMs', 'kubernetes_node'])
-    # Normalize dtypes
-    try:
-        df['timeMs'] = df['timeMs'].astype(np.int64)
-    except Exception:
-        if 'time' in df.columns:
+    # Column compatibility (AIOps25 / 天池 / 自定义数据)
+    if 'timeMs' not in df.columns:
+        if 'timestamp' in df.columns:
+            try:
+                ts = df['timestamp'].astype(np.int64)
+                med = int(np.nanmedian(ts.to_numpy()))
+                if med > 10**14:
+                    df['timeMs'] = ts // 1_000_000
+                elif med > 10**11:
+                    df['timeMs'] = ts
+                else:
+                    df['timeMs'] = ts * 1000
+            except Exception:
+                return None
+        elif 'time' in df.columns:
             try:
                 df['timeMs'] = pd.to_datetime(df['time']).astype('int64') // 10**6
             except Exception:
                 return None
         else:
             return None
+
+    if 'kubernetes_node' not in df.columns:
+        if 'instance_id' in df.columns:
+            df['kubernetes_node'] = df['instance_id']
+        elif 'node' in df.columns:
+            df['kubernetes_node'] = df['node']
+        else:
+            return None
+
+    # Add missing metrics with NaN if absent
+    for m in INFRA_METRICS:
+        if m not in df.columns:
+            df[m] = np.nan
+    df = df[['timeMs', 'kubernetes_node'] + INFRA_METRICS].copy()
+    df = df.dropna(subset=['timeMs', 'kubernetes_node'])
+    try:
+        df['timeMs'] = df['timeMs'].astype(np.int64)
+    except Exception:
+        return None
 
     host_idx: Dict[str, Dict[str, Any]] = {}
     for host, g in df.groupby('kubernetes_node'):

@@ -71,8 +71,12 @@ class TraceClassifier(nn.Module):
         host_feat_drop: float = 0.20,
         host_attn_drop: float = 0.10,
         host_state_dim: int = 0,
+        isolate_host_graph: bool = True,
+        enable_host_coloc: bool = True,
     ):
         super().__init__()
+        self.isolate_host_graph = bool(isolate_host_graph)
+        self.enable_host_coloc = bool(enable_host_coloc)
         # Embeddings
         self.api_emb    = nn.Embedding(api_vocab + 1, emb)
         self.status_emb = nn.Embedding(status_vocab + 1, emb)
@@ -83,13 +87,10 @@ class TraceClassifier(nn.Module):
         in_dim = emb * 5 + emb  # api/status/node/depth/pos + latency
         self.merge = nn.Linear(in_dim, gc_hidden)
 
-        # optional host_state projection (if provided)
+        # optional host_state projection (padded/truncated cleanly across 3-metric/6-metric/7-metric datasets)
         self.host_state_dim = int(host_state_dim) if host_state_dim is not None else 0
-        self.host_state_mlp = (
-            nn.Linear(self.host_state_dim, gc_hidden)
-            if self.host_state_dim and self.host_state_dim > 0
-            else None
-        )
+        fixed_dim = self.host_state_dim if self.host_state_dim > 0 else 24
+        self.host_state_mlp = nn.Linear(int(fixed_dim), gc_hidden)
 
         # 调用图：固定使用 GCN
         self.gcn1 = GraphConv(gc_hidden, gc_hidden, allow_zero_in_degree=True)
@@ -109,7 +110,7 @@ class TraceClassifier(nn.Module):
                 allow_zero_in_degree=True,
             )
             self.h_host2 = GATConv(
-                gc_hidden,
+                gc_hidden * host_heads,
                 gc_hidden,
                 num_heads=1,
                 feat_drop=host_feat_drop,
@@ -140,25 +141,44 @@ class TraceClassifier(nn.Module):
         self.head_c3   = nn.Linear(cls_hidden, 3)
         self.head_type = nn.Linear(cls_hidden, n_types if n_types > 0 else 1)
 
-    def _make_host_graph(self, node_ids: torch.Tensor) -> dgl.DGLGraph:
-        # node_ids: (N,) long on GPU
-        groups = {}
-        for i, nid in enumerate(node_ids.tolist()):
-            groups.setdefault(nid, []).append(i)
-
-        src_list, dst_list = [], []
-        for _, idxs in groups.items():
-            if len(idxs) <= 1:
-                continue
-            idxs.sort()
-            for a, b in zip(idxs[:-1], idxs[1:]):
-                # 链式 + 双向
-                src_list.extend([a, b])
-                dst_list.extend([b, a])
-
+    def _make_host_graph(self, node_ids: torch.Tensor, batch_num_nodes=None) -> dgl.DGLGraph:
+        """Build host co-location graph.
+        When isolate_host_graph=True (default), co-location edges are built strictly
+        within each individual Trace in a batch so batch size never alters predictions.
+        Missing/unknown hosts (node_id <= 0) receive self-loops only.
+        """
         device = node_ids.device
         N = node_ids.size(0)
         loop = torch.arange(N, device=device, dtype=torch.long)
+
+        if not self.enable_host_coloc or N == 0:
+            return dgl.graph((loop, loop), num_nodes=N, idtype=torch.int64, device=device)
+
+        nid_list = node_ids.tolist()
+        if self.isolate_host_graph and batch_num_nodes is not None:
+            slices = []
+            offset = 0
+            for cnt in batch_num_nodes:
+                c = int(cnt)
+                slices.append((offset, offset + c))
+                offset += c
+        else:
+            slices = [(0, N)]
+
+        src_list, dst_list = [], []
+        for start, end in slices:
+            groups = {}
+            for i in range(start, end):
+                nid = int(nid_list[i])
+                if nid <= 0:
+                    continue
+                groups.setdefault(nid, []).append(i)
+            for _, idxs in groups.items():
+                if len(idxs) <= 1:
+                    continue
+                for a, b in zip(idxs[:-1], idxs[1:]):
+                    src_list.extend([a, b])
+                    dst_list.extend([b, a])
 
         if len(src_list) == 0:
             src = loop
@@ -184,10 +204,16 @@ class TraceClassifier(nn.Module):
         device = g.device
         x = x.to(device).contiguous()
 
-        # fuse host_state features if available
+        # fuse host_state features if available (pad/truncate cleanly across datasets)
         if self.host_state_mlp is not None and "host_state" in g.ndata:
             hs = g.ndata["host_state"].to(device).float()
             if hs.dim() == 2 and hs.size(0) == x.size(0):
+                if isinstance(self.host_state_mlp, nn.Linear):
+                    in_dim = int(self.host_state_mlp.in_features)
+                    if hs.size(1) < in_dim:
+                        hs = F.pad(hs, (0, in_dim - int(hs.size(1))), value=0.0)
+                    elif hs.size(1) > in_dim:
+                        hs = hs[:, :in_dim]
                 hs_proj = self.host_state_mlp(hs)
                 x = x + hs_proj
 
@@ -205,8 +231,9 @@ class TraceClassifier(nn.Module):
         h_call = F.relu(self.gcn1(g_call, x))
         h_call = self.gcn2(g_call, h_call)
 
-        # Host 共址图
-        g_host = self._make_host_graph(g.ndata["node_id"])
+        # Host 共址图（按 Trace 边界隔离，消除批内跨 Trace 泄漏）
+        batch_sizes = g.batch_num_nodes().tolist() if g.batch_size > 1 else [g.num_nodes()]
+        g_host = self._make_host_graph(g.ndata["node_id"], batch_num_nodes=batch_sizes)
         if self.host_kind == "gat":
             h_host = self.h_host1(g_host, x)
             if h_host.dim() == 3:

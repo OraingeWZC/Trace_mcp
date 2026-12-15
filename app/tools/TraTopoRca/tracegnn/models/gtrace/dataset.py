@@ -71,6 +71,43 @@ class TrainDataset(DGLDataset):
             self.infra_index = load_host_infra_index(processed_dir)
         except Exception:
             self.infra_index = None
+        # Diagnostics: infra coverage for HostState feature
+        try:
+            hs_cfg = getattr(config, 'HostState', None)
+            if hs_cfg is not None and bool(getattr(hs_cfg, 'enable', False)):
+                if self.infra_index is None:
+                    logger.warning(
+                        "HostState 已启用，但未能加载 infra_index；host_state 将为全零。请检查 `{}` 下是否存在 `merged_all_infra.csv` 或 `host_infra_index.pkl`。",
+                        processed_dir,
+                    )
+                else:
+                    host_count = int(len(self.id_manager.host_id))
+                    hit_exact, hit_relaxed, total = 0, 0, 0
+                    for hid in range(1, max(host_count, 1)):
+                        try:
+                            hname = self.id_manager.host_id.rev(int(hid))
+                        except Exception:
+                            hname = None
+                        if not hname:
+                            continue
+                        hname_s = str(hname)
+                        if (not hname_s) or (hname_s.lower() in ('.nan', 'nan', 'none')):
+                            continue
+                        total += 1
+                        if hname_s in self.infra_index:
+                            hit_exact += 1
+                            continue
+                        short = '.'.join(hname_s.split('.')[-4:])
+                        if short in self.infra_index:
+                            hit_relaxed += 1
+                    if total > 0:
+                        logger.info(
+                            "InfraIndex 覆盖(TrainDataset): exact={}/{} ({:.1f}%) relaxed_ip={}/{} ({:.1f}%)",
+                            hit_exact, total, 100.0 * hit_exact / total,
+                            hit_relaxed, total, 100.0 * hit_relaxed / total,
+                        )
+        except Exception:
+            pass
         # load host topology disabled on training side (no one-hop topo approx)
         self.host_adj = {}
         # load infra index for sequence (OmniAnomaly backend)

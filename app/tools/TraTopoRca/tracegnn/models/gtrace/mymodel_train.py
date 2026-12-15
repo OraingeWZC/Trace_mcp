@@ -246,19 +246,13 @@ def trainer(config: ExpConfig,
         except Exception as e:
             logger.debug(f"Skip writing training dynamics CSV: {e}")
 
-        # DUBUG:取消Val，缩短时间
-        # # Val 1 epoch
-        # val_total, val_struct, val_lat = val_epoch(config, val_loader, model)
-        # # Set output
-        # logger.info(f'Valid Epoch: {epoch}  Loss: {val_total} Structure Loss: {val_struct} Latency Loss: {val_lat}')
+        # Val 1 epoch（用验证集 loss 做 early-stopping，避免仅按训练集过拟合保存权重）
+        val_total, val_struct, val_lat = val_epoch(config, val_loader, model)
+        logger.info(f'Valid Epoch: {epoch}  Loss: {val_total} Structure Loss: {val_struct} Latency Loss: {val_lat}')
 
-        # If validation loss is smaller than min_val_loss, save the model
-        
-        # DEBUG:取消Val，缩短时间
-        # if val_total < min_val_loss:
-        #     min_val_loss = val_total
-        if train_total < min_val_loss:
-            min_val_loss = train_total
+        # 用验证集 loss 决定是否保存最优模型
+        if val_total < min_val_loss:
+            min_val_loss = val_total
 
             if test_loader is not None:
                 logger.info("Valid loss is smaller. Start evaluation...")

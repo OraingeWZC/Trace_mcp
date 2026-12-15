@@ -57,7 +57,7 @@ def main(exp: mltk.Experiment):
             p98 = getattr(config.RuntimeInfo, "latency_p98", None)
             if lr is not None:
                 logger.info(
-                    "[Debug] latency_range: shape=%s finite=%s min=%.6f max=%.6f",
+                    "[Debug] latency_range: shape={} finite={} min={:.6f} max={:.6f}",
                     tuple(lr.shape),
                     bool(torch.isfinite(lr).all().item()),
                     float(lr.min().item()),
@@ -66,7 +66,7 @@ def main(exp: mltk.Experiment):
                 std = lr[:, 1]
                 frac_std10 = float((std == 10.0).float().mean().item())
                 logger.info(
-                    "[Debug] latency_range std: finite=%s min=%.6f max=%.6f frac(std==10)=%.4f",
+                    "[Debug] latency_range std: finite={} min={:.6f} max={:.6f} frac(std==10)={:.4f}",
                     bool(torch.isfinite(std).all().item()),
                     float(std.min().item()),
                     float(std.max().item()),
@@ -74,7 +74,7 @@ def main(exp: mltk.Experiment):
                 )
             if p98 is not None:
                 logger.info(
-                    "[Debug] latency_p98: shape=%s finite=%s min=%.6f max=%.6f",
+                    "[Debug] latency_p98: shape={} finite={} min={:.6f} max={:.6f}",
                     tuple(p98.shape),
                     bool(torch.isfinite(p98).all().item()),
                     float(p98.min().item()),

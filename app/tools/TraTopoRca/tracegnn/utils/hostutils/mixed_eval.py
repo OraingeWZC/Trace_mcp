@@ -101,6 +101,48 @@ def _apply_hetero_propagation(svc_scores: Dict[int, float],
     return out
 
 
+def _hosts_for_service_in_trace(
+    service_id: int,
+    service_ids_np: np.ndarray,
+    host_ids_np: np.ndarray,
+) -> Set[int]:
+    """返回该 trace 内指定 service 对应的 host 集合（host_id > 0）。"""
+    hosts: Set[int] = set()
+    try:
+        sid = int(service_id)
+        for i in range(len(service_ids_np)):
+            if int(service_ids_np[i]) != sid:
+                continue
+            h = int(host_ids_np[i])
+            if h > 0:
+                hosts.add(h)
+    except Exception:
+        return set()
+    return hosts
+
+
+def _infer_allowed_hosts_by_top_service(
+    svc_scores: Dict[int, float],
+    service_ids_np: np.ndarray,
+    host_ids_np: np.ndarray,
+) -> Optional[Set[int]]:
+    """基于当前 trace 最可疑服务 (top-1) 推断允许参与混合 RCA 的 host 候选集合：
+    - None：svc_scores 为空，不做限制
+    - set()：top-1 服务无 host 映射，明确抑制无关 host 抢占 mixed Top-1
+    - 非空集合：仅允许 top-1 服务的宿主 host 集合参与
+    """
+    if not svc_scores:
+        return None
+    try:
+        top_svc = int(max(svc_scores.items(), key=lambda kv: kv[1])[0])
+    except Exception:
+        return None
+    hosts = _hosts_for_service_in_trace(top_svc, service_ids_np, host_ids_np)
+    if not hosts:
+        return set()
+    return hosts
+
+
 # ============================
 # URS 路径（基础 + SInfra + Jaccard）
 # ============================
@@ -196,14 +238,25 @@ def evaluate_mixed_root_cause_urs(
         host_ids = g.ndata['host_id']
         fc_id = trace.get('fault_category', None)
 
-        # 识别是否主机类故障
+        # 识别是否主机类故障（隔离 service_id 与 host_id 共享整数空间碰撞）
+        _NODE_FC_NAMES = {
+            'diskfull', 'nodedown', 'nodecpuhigh', 'nodememoryoom', 'nodedisk',
+            'node cpu stress', 'node memory stress', 'node disk fill',
+        }
         is_host_fault = False
         if fc_id is not None and fault_category_names:
-            name = fault_category_names.get(int(fc_id), '').lower()
-            is_host_fault = name.startswith('node') or ('host' in name)
+            name = fault_category_names.get(int(fc_id), '').strip().lower()
+            is_host_fault = name.startswith('node') or ('host' in name) or (name in _NODE_FC_NAMES)
         else:
             try:
-                is_host_fault = gt_int in set(map(int, host_ids.detach().cpu().numpy().tolist()))
+                svc_id_set = set(map(int, service_ids.detach().cpu().numpy().tolist()))
+                host_id_set = set(map(int, host_ids.detach().cpu().numpy().tolist()))
+                if gt_int in svc_id_set:
+                    is_host_fault = False
+                elif gt_int in host_id_set:
+                    is_host_fault = True
+                else:
+                    is_host_fault = False
             except Exception:
                 is_host_fault = False
 
@@ -494,9 +547,21 @@ def evaluate_mixed_root_cause_rerank(
 
         # 2) 主机侧基础分：模型池化 + rho 注意力 + SInfra (+ HostNLL)
         ns2 = ns
+        sids_np = service_ids.detach().cpu().numpy()
         hids_np = host_ids.detach().cpu().numpy()
+
+        # 若 top-1 服务缺失 host 映射，抑制无关 host 侧分数避免抢占 mixed Top-1
+        allowed_hosts = _infer_allowed_hosts_by_top_service(svc_base, sids_np, hids_np)
+
         pooled_model = _host_pool_scores(ns2, hids_np, topk_pool=3)
         uniq_hosts = sorted({int(h) for h in hids_np if int(h) > 0})
+        if allowed_hosts is not None:
+            if not allowed_hosts:
+                pooled_model = {}
+                uniq_hosts = []
+            else:
+                pooled_model = {int(h): float(v) for h, v in pooled_model.items() if int(h) in allowed_hosts}
+                uniq_hosts = [int(h) for h in uniq_hosts if int(h) in allowed_hosts]
         # rho 注意力
         rho: Dict[int, float] = {}
         if uniq_hosts:

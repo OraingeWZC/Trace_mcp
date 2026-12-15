@@ -94,30 +94,61 @@ def analyze_anomaly_scores(
         # 'best_rc_latency': float(best_rc_latency)
     })
 
-    # ====== 使用MAD方法计算阈值 ======
-    if threshold is None:
-        _, threshold, median, mad = mad_threshold(score_list)
-    result_dict['threshold'] = float(threshold)
+    # ====== 使用MAD方法计算阈值（作为无监督参考阈值） ======
+    _, mad_thr, median, mad = mad_threshold(score_list)
+    result_dict['mad_threshold'] = float(mad_thr)
+    result_dict['threshold'] = float(mad_thr)  # backward-compatible alias
     result_dict['median'] = float(median)
     result_dict['mad'] = float(mad)
 
-    # ====== F1 at 阈值 ======
+    # 如果外部显式传 threshold（例如冻结验证集阈值），优先保留在 user_* 口径
+    user_thr = None
+    if threshold is not None:
+        try:
+            user_thr = float(threshold)
+        except Exception:
+            user_thr = None
+
+    # ====== F1 at 各种阈值 ======
     F = log_error(f1_score, default_value=math.nan)
     P = log_error(precision_score, default_value=math.nan)
     R = log_error(recall_score, default_value=math.nan)
 
-    def fscore_for_label(label):
+    def fscore_for_label(label, thr):
         not_label = 2 if label == 1 else 1
         mask = label_list != not_label
-        return F(label_list[mask] != 0, score_list[mask] > threshold)
+        return F(label_list[mask] != 0, score_list[mask] > thr)
 
+    def pack_at(thr_val: float, prefix: str) -> dict:
+        return {
+            f'{prefix}_threshold': float(thr_val),
+            f'{prefix}_fscore': float(F(is_anomaly_list, score_list > thr_val)),
+            f'{prefix}_precision': float(P(is_anomaly_list, score_list > thr_val)),
+            f'{prefix}_recall': float(R(is_anomaly_list, score_list > thr_val)),
+        }
+
+    # 1) best 阈值口径
+    try:
+        best_thr = float(best_threshold)
+    except Exception:
+        best_thr = 0.0
+    result_dict.update(pack_at(best_thr, 'best'))
     result_dict.update({
-        'fscore': float(F(is_anomaly_list, score_list > threshold)),
-        'precision': float(P(is_anomaly_list, score_list > threshold)),
-        'recall': float(R(is_anomaly_list, score_list > threshold)),
-        # 'fscore_structure': float(fscore_for_label(1)),
-        # 'fscore_latency': float(fscore_for_label(2)),
+        'fscore': float(result_dict.get('best_fscore', 0.0)),
+        'precision': float(result_dict.get('best_pr', result_dict.get('best_precision', 0.0))),
+        'recall': float(result_dict.get('best_rc', result_dict.get('best_recall', 0.0))),
     })
+
+    # 2) MAD 阈值口径（无监督参考）
+    result_dict.update(pack_at(float(mad_thr), 'mad'))
+
+    # 3) 用户显式冻结阈值口径（如有）
+    if user_thr is not None:
+        result_dict.update(pack_at(float(user_thr), 'user'))
+        result_dict['threshold'] = float(user_thr)
+        result_dict['fscore'] = float(result_dict['user_fscore'])
+        result_dict['precision'] = float(result_dict['user_precision'])
+        result_dict['recall'] = float(result_dict['user_recall'])
 
     # ====== 保存结果（可选） ======
     if save_dict and method and dataset:

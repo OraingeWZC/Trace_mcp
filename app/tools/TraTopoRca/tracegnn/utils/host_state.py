@@ -60,19 +60,40 @@ def load_host_infra_index(processed_dir: str) -> Optional[Dict[str, Dict[str, An
         df = pd.read_csv(path)
     except Exception:
         return None
-    if 'timeMs' not in df.columns or 'kubernetes_node' not in df.columns:
-        return None
-    # normalize
-    try:
-        df['timeMs'] = df['timeMs'].astype(np.int64)
-    except Exception:
-        if 'time' in df.columns:
+    # 列名兼容处理：支持 timeMs / timestamp(ns/ms/s) / time，以及 kubernetes_node / instance_id / node
+    if 'timeMs' not in df.columns:
+        if 'timestamp' in df.columns:
+            try:
+                ts = df['timestamp'].astype(np.int64)
+                med = int(np.nanmedian(ts.to_numpy()))
+                if med > 10**14:
+                    df['timeMs'] = ts // 1_000_000
+                elif med > 10**11:
+                    df['timeMs'] = ts
+                else:
+                    df['timeMs'] = ts * 1000
+            except Exception:
+                return None
+        elif 'time' in df.columns:
             try:
                 df['timeMs'] = pd.to_datetime(df['time']).astype('int64') // 10**6
             except Exception:
                 return None
         else:
             return None
+
+    if 'kubernetes_node' not in df.columns:
+        if 'instance_id' in df.columns:
+            df['kubernetes_node'] = df['instance_id']
+        elif 'node' in df.columns:
+            df['kubernetes_node'] = df['node']
+        else:
+            return None
+
+    try:
+        df['timeMs'] = df['timeMs'].astype(np.int64)
+    except Exception:
+        return None
     # keep numeric columns for metrics (present or not)
     cols = ['timeMs', 'kubernetes_node'] + [c for c in DEFAULT_METRICS + DISK_METRICS if c in df.columns]
     df = df[cols].copy()

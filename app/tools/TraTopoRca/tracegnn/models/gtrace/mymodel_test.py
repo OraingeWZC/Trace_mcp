@@ -37,19 +37,26 @@ def main():
 
     ap = argparse.ArgumentParser(description='Evaluate existing checkpoint without training')
     ap.add_argument('--model', default=None, help='Path to model checkpoint (state_dict); overrides config.model_path if set')
-    ap.add_argument('--report-dir', default=None, help='Override report dir under processed (e.g., reports_1119) or absolute path')
-    ap.add_argument('--export-debug', action='store_true', help='Enable extra RCA debug outputs and conflict CSV')
-    ap.add_argument('--batch-size', type=int, default=None, help='Override eval batch size')
+    ap.add_argument('--report-dir', '--report_dir', dest='report_dir', default=None, help='Override report dir under processed (e.g., reports_1119) or absolute path')
+    ap.add_argument('--export-debug', '--export_debug', dest='export_debug', action='store_true', help='Enable extra RCA debug outputs and conflict CSV')
+    ap.add_argument('--batch-size', '--batch_size', dest='batch_size', type=int, default=None, help='Override eval batch size')
+    ap.add_argument('--device', default=None, help='Override compute device, e.g. cpu or cuda')
     ap.add_argument('--dataset', default=None, help='Override dataset name (default from config)')
-    ap.add_argument('--test-dataset', default=None, help='Override test split name (default from config)')
-    ap.add_argument('--dataset-root', default=None, help='Override dataset root directory (default from config)')
+    ap.add_argument('--test-dataset', '--test_dataset', dest='test_dataset', default=None, help='Override test split name (default from config)')
+    ap.add_argument('--dataset-root', '--dataset_root', dest='dataset_root', default=None, help='Override dataset root directory (default from config)')
     ap.add_argument('--limit', type=int, default=None, help='Limit number of traces (debug mode)')
+    ap.add_argument('--mode', type=str, default='all', choices=['all', 'anomaly', 'rca'],
+                    help='评估模式: all=故障预警+根因定位(默认), anomaly=仅故障预警, rca=仅根因定位')
+    ap.add_argument('--threshold', type=float, default=None, help='Optional frozen validation threshold for anomaly detection')
     args = ap.parse_args()
     sys.argv = [sys.argv[0]]
 
     # Build config via mltk experiment (to keep nested config behavior)
     with mltk.Experiment(ExpConfig) as exp:
         config: ExpConfig = exp.config
+
+        if args.device:
+            config.device = args.device
 
         # Optional overrides
         if args.dataset:
@@ -87,6 +94,20 @@ def main():
             batch_size=(config.test_batch_size or config.batch_size),
         )
 
+        # ── 打印测试集基本信息 ──
+        try:
+            n_traces = len(test_dataset)
+            t_start = getattr(test_dataset, 'start_time', None)
+            t_end   = getattr(test_dataset, 'end_time',   None)
+            if t_start and t_end:
+                logger.info(f"开始读取测试集 测试集时间范围: {t_start} ~ {t_end}  测试集Trace条数: {n_traces}")
+            else:
+                logger.info(f"开始读取测试集  测试集Trace条数: {n_traces}")
+        except Exception:
+            logger.info("开始读取测试集")
+        mode_label = {'all': '故障预警 + 根因定位', 'anomaly': '仅故障预警', 'rca': '仅根因定位'}
+        logger.info(f"评估模式: {mode_label.get(args.mode, args.mode)}")
+
         # Build model and load checkpoint
         model = MyTraceAnomalyModel(config).to(config.device)
         # Resolve checkpoint path (relative paths are under dataset_root_dir/dataset)
@@ -100,7 +121,7 @@ def main():
             base_dir = os.path.join(config.dataset_root_dir, config.dataset)
             ckpt_path = os.path.join(base_dir, rel_ckpt_path)
         if not os.path.isfile(ckpt_path):
-            logger.warning(f"Checkpoint not found: {ckpt_path}. Proceeding without loading state.")
+            raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}; refusing to evaluate an untrained model.")
         else:
             state = torch.load(ckpt_path, map_location=config.device)
             model.load_state_dict(state)
@@ -120,13 +141,14 @@ def main():
         infra_index_obj = load_host_infra_index(processed_dir)
 
         # Run evaluation
-        evaluate(config, 
-                test_loader, 
-                model, 
-                # ✅ 把上面加载好的对象传进去
+        evaluate(config,
+                test_loader,
+                model,
                 id_manager=id_manager_obj,
                 host_adj=host_adj_obj,
-                infra_index=infra_index_obj
+                infra_index=infra_index_obj,
+                mode=args.mode,
+                frozen_threshold=args.threshold,
         )
 
 

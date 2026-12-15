@@ -119,6 +119,7 @@ def main():
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
     bce = nn.BCEWithLogitsLoss()
     ce = nn.CrossEntropyLoss()
+    ce_type = nn.CrossEntropyLoss(reduction="none")
 
     show_progress = not args.no_progress
 
@@ -141,8 +142,8 @@ def main():
             l1 = bce(out["logit_bin"], yb)
             l2 = ce(out["logits_c3"], yc)
             if mt.sum() > 0:
-                # 只在有细类标签的样本上统计 type loss
-                l3 = (ce(out["logits_type"], yt) * mt).sum() / (mt.sum() + 1e-6)
+                # 仅在有细类标签的样本上按样本掩码求平均（修复 reduction='mean' 导致的掩码失效 Bug）
+                l3 = (ce_type(out["logits_type"], yt) * mt).sum() / (mt.sum() + 1e-6)
             else:
                 l3 = l1 * 0.0
             loss = 0.1 * l1 + 0.2 * l2 + 0.7 * l3
@@ -174,7 +175,7 @@ def main():
         # 早停监控：以 val loss 为准
         if vaL < best - args.early_stop_min_delta:
             best = vaL
-            best_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             no_improve = 0
         else:
             no_improve += 1

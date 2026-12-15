@@ -282,21 +282,17 @@ class MyTraceAnomalyModel(nn.Module):
         gnn_type = getattr(config.Model, 'structure_gnn', 'GIN')
         print(f" > Structure Branch : ISOC_VGAE (GNN Type: {gnn_type})")
         
-        # 2. 时延分支
+        # 2. 时延分支（实际固定使用 Child-Sum Tree-LSTM 层次化时延解码器）
         self.latency_model_type = getattr(config.Model, 'latency_model', 'tree')
-        if self.latency_model_type == 'bert':
-            # 打印 TraceBERT 的关键参数，确认是否生效
-            print(f" > Latency Branch   : TraceBERT (Transformer)")
-            print(f"     |-- d_model    : {config.Model.latency_feature_size} (Should be >= 64)")
-            print(f"     |-- n_heads    : {getattr(config.Model, 'bert_n_heads', 4)}")
-            print(f"     |-- layers     : {getattr(config.Model, 'bert_n_layers', 2)}")
-        else:
-            print(f" > Latency Branch   : Tree-LSTM (Recursive)")
-            print(f"     |-- hidden_dim : {config.Model.latency_feature_size}")
+        print(f" > Latency Branch   : Tree-LSTM (Child-Sum Recursive)")
+        print(f"     |-- hidden_dim : {config.Model.latency_feature_size}")
 
         # 3. 主机分支
         if self.enable_host_channel:
-            backend_name = "Anomaly Transformer" if self.host_backend == 'anomaly_transformer' else "OmniAnomaly (GRU-VAE)"
+            if callable(getattr(self, 'host_sequence_handler', None)):
+                backend_name = "HostSequenceV2 (Causal Masked GRU-VAE)"
+            else:
+                backend_name = "HostOmniAnomaly (GRU-VAE) / HostVAE"
             print(f" > Host Branch      : {backend_name}")
             if self.host_backend == 'anomaly_transformer':
                 hc_cfg = getattr(self.config, "HostChannel", None)
@@ -411,7 +407,11 @@ class MyTraceAnomalyModel(nn.Module):
         # Host-Channel auxiliary head: prefer OmniAnomaly on sequences if available; fallback to snapshot VAE
         loss_host = torch.tensor(0.0, device=device)
         host_nll_dict: Optional[Dict[int, float]] = None
-        if getattr(self, "enable_host_channel", False) and ("host_id" in g.ndata):
+        if callable(getattr(self, 'host_sequence_handler', None)):
+            # Opt-in v2: tensor transport, explicit masks and per-Trace host identity.
+            # Errors must propagate; never silently fall back to the snapshot head.
+            loss_host, host_nll_dict = self.host_sequence_handler(g)
+        elif getattr(self, "enable_host_channel", False) and ("host_id" in g.ndata):
             # Try sequence backend first
             seq_dict = getattr(g, 'host_seq', None)
             if (self.host_backend == 'omni') and (seq_dict is not None) and isinstance(seq_dict, dict) and (self.host_omni is not None) and len(seq_dict) > 0:
@@ -457,7 +457,8 @@ class MyTraceAnomalyModel(nn.Module):
                       + 0.5 * (loss_latency   / (sigma_l ** 2))
                       + torch.log(sigma_s) + torch.log(sigma_l))
 
-        if getattr(self, "enable_host_channel", False) and (self.log_sigma_host is not None):
+        host_available = not callable(getattr(self, 'host_sequence_handler', None)) or bool(host_nll_dict)
+        if getattr(self, "enable_host_channel", False) and (self.log_sigma_host is not None) and host_available:
             sigma_h = torch.exp(self.log_sigma_host)
             loss_total = loss_total + 0.5 * (loss_host / (sigma_h ** 2)) + torch.log(sigma_h)
 
@@ -484,7 +485,8 @@ class MyTraceAnomalyModel(nn.Module):
             "beta": 0.5 / (sigma_l ** 2)             # 延迟异常权重
         }
         # 暴露主机 Kendall 权重 gamma（用于评估端融合权重）
-        if getattr(self, "enable_host_channel", False) and (self.log_sigma_host is not None):
+        host_available = not callable(getattr(self, 'host_sequence_handler', None)) or bool(host_nll_dict)
+        if getattr(self, "enable_host_channel", False) and (self.log_sigma_host is not None) and host_available:
             try:
                 sigma_h = torch.exp(self.log_sigma_host)
                 result["gamma"] = 0.5 / (sigma_h ** 2)

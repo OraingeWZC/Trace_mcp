@@ -26,13 +26,17 @@ def evaluate(config: ExpConfig,
              dataloader: dgl.dataloading.GraphDataLoader, 
              model: MyTraceAnomalyModel, 
              epoch: Optional[int] = None,
-             # ✅ 新增下面这三个参数，默认值为 None
              id_manager=None,
              host_adj=None,
-             infra_index=None):
+             infra_index=None,
+             mode: str = 'all',
+             frozen_threshold: Optional[float] = None):
     """
     Evaluate MyTraceAnomalyModel (基于 total_loss / structure_loss / latency_loss)
-    同时进行根因定位分析
+    mode: 'all'      - 故障预警 + 根因定位（默认）
+          'anomaly'  - 仅故障预警
+          'rca'      - 仅根因定位
+    frozen_threshold: 若提供，则严格使用冻结验证集阈值而非测试集 best_threshold
     """
     device = config.device
     n_z = config.Model.n_z
@@ -223,35 +227,43 @@ def evaluate(config: ExpConfig,
                 weighted_structure = float((alpha_w * nll_structure).item())
                 weighted_latency = float((beta_w * nll_latency).item())
 
-                # 节点级分数（用于 RCA 可视化，也可用于 anomaly detection 的 topK 聚合）
+                # 节点级分数：RCA 需同 trace 内相对排序(zscore)，异常检测需跨 trace 可比(raw)
                 if 'node_structure_scores' in pred and 'node_latency_scores' in pred:
-                    # 节点级分数：先做每条 trace 内的稳健标准化，再按评测权重组合
                     def _zscore(x: torch.Tensor) -> torch.Tensor:
+                        x = x.float()
                         m = torch.mean(x)
                         s = torch.std(x)
                         return (x - m) / (s + 1e-6)
 
-                    node_struct = _zscore(pred['node_structure_scores'])
-                    node_lat    = _zscore(pred['node_latency_scores'])
                     alpha_override = getattr(getattr(config, 'RCA', None), 'eval_alpha', None)
                     beta_override  = getattr(getattr(config, 'RCA', None), 'eval_beta', None)
                     alpha_w = float(alpha_override) if alpha_override is not None else float(pred['alpha'])
                     beta_w  = float(beta_override)  if beta_override  is not None else float(pred['beta'])
-                    combined_node_scores = alpha_w * node_struct + beta_w * node_lat
 
-                    # 在服务级聚合阶段再做归一化，这里保留节点级组合分数
-                    single_test_graph.ndata['node_anomaly_score'] = combined_node_scores
+                    node_struct_raw = pred['node_structure_scores'].float()
+                    node_lat_raw    = pred['node_latency_scores'].float()
+                    combined_node_scores_raw = alpha_w * node_struct_raw + beta_w * node_lat_raw
+
+                    node_struct_z = _zscore(node_struct_raw)
+                    node_lat_z    = _zscore(node_lat_raw)
+                    combined_node_scores_rca = alpha_w * node_struct_z + beta_w * node_lat_z
+
+                    # RCA: per-trace zscore 后的组合分数
+                    single_test_graph.ndata['node_anomaly_score'] = combined_node_scores_rca
                     single_test_graph.ndata['node_structure_score'] = pred['node_structure_scores']
                     single_test_graph.ndata['node_latency_score'] = pred['node_latency_scores']
-                    current_node_scores = combined_node_scores
+                    # Detection: raw 组合分数做 topK 聚合（跨 trace 可比）
+                    current_node_scores = combined_node_scores_raw
+                    rca_node_scores = combined_node_scores_rca
                 else:
                     logger.warning(f"Graph {graph_key}: No node scores in prediction output.")
                     current_node_scores = torch.zeros(single_test_graph.num_nodes(), device=device)
+                    rca_node_scores = current_node_scores
 
                 # ---------------- Anomaly detection graph-level score (configurable) ----------------
                 # NOTE: Kendall weights (alpha/beta/gamma) are learned for balancing TRAINING losses,
                 # but anomaly detection benefits from a score definition that matches the dataset's signal.
-                mode = str(getattr(rca_cfg, 'detector_score_mode', 'sl')).lower() if rca_cfg is not None else 'sl'
+                score_mode = str(getattr(rca_cfg, 'detector_score_mode', 'sl')).lower() if rca_cfg is not None else 'sl'
                 topk = int(getattr(rca_cfg, 'detector_topk', 5)) if rca_cfg is not None else 5
                 topk = max(1, topk)
 
@@ -281,13 +293,13 @@ def evaluate(config: ExpConfig,
                 except Exception:
                     node_topk_score = 0.0
 
-                if mode == 'sl':
+                if score_mode == 'sl':
                     anomaly_score = weighted_structure + weighted_latency
-                elif mode == 'slh':
+                elif score_mode == 'slh':
                     anomaly_score = weighted_structure + weighted_latency + gamma_w * host_loss_val
-                elif mode == 'topk_sl':
+                elif score_mode == 'topk_sl':
                     anomaly_score = node_topk_score
-                elif mode == 'topk_slh':
+                elif score_mode == 'topk_slh':
                     anomaly_score = node_topk_score + gamma_w * host_loss_val
                 else:
                     # Backward-compatible fallback
@@ -301,7 +313,7 @@ def evaluate(config: ExpConfig,
                     'graph': single_test_graph,
                     'trace_id': graph_key,
                     'is_anomalous': int(single_graph_anomaly_label) > 0,
-                    'node_scores': current_node_scores,
+                    'node_scores': rca_node_scores,
                     'fault_category': fault_category_val,
                 }
                 # 透传 HostNLL（若模型提供）
@@ -335,22 +347,72 @@ def evaluate(config: ExpConfig,
         # Get overall graph level result
         overall_result = analyze_anomaly_scores(
             score_list=anomaly_score_array,
-            label_list=graph_label_array
+            label_list=graph_label_array,
+            threshold=frozen_threshold,
         )
         logger.info(overall_result)
 
-        # Compute confusion matrix (TP/FP/TN/FN) on test set using the chosen threshold
-        # Prefer best_threshold (max F1) to improve F-score; fallback to MAD-based 'threshold'
-        try:
-            thr = float(overall_result.get('best_threshold', overall_result.get('threshold', 0.0)))
-        except Exception:
-            thr = 0.0
+        # Compute confusion matrix (TP/FP/TN/FN) using frozen_threshold if provided, else best_threshold/fallback
+        if frozen_threshold is not None:
+            thr = float(frozen_threshold)
+            thr_protocol = 'frozen_validation_threshold'
+        else:
+            try:
+                thr = float(overall_result.get('best_threshold', overall_result.get('threshold', 0.0)))
+            except Exception:
+                thr = 0.0
+            thr_protocol = 'legacy_test_label_best_f1_or_fallback'
         y_true = (graph_label_array > 0).astype(int)
         y_pred = (anomaly_score_array > thr).astype(int)
         tp = int(((y_pred == 1) & (y_true == 1)).sum())
         fp = int(((y_pred == 1) & (y_true == 0)).sum())
         tn = int(((y_pred == 0) & (y_true == 0)).sum())
         fn = int(((y_pred == 0) & (y_true == 1)).sum())
+
+        # Export per-trace anomaly predictions for downstream Stage-2 SVND linkage
+        if mode in ('all', 'anomaly') and epoch is None:
+            import csv
+            import json
+            report_dir = getattr(config, 'report_dir', 'reports')
+            if not os.path.isabs(report_dir):
+                report_dir = os.path.join(processed_dir, report_dir)
+            os.makedirs(report_dir, exist_ok=True)
+            with open(os.path.join(report_dir, 'anomaly_predictions.csv'), 'w', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=['trace_id', 'anomaly_score', 'threshold', 'predicted_anomaly'])
+                writer.writeheader()
+                for i, rec in enumerate(all_trace_info):
+                    writer.writerow({
+                        'trace_id': rec['trace_id'],
+                        'anomaly_score': float(anomaly_score_array[i]),
+                        'threshold': thr,
+                        'predicted_anomaly': int(y_pred[i]),
+                    })
+            precision = tp / max(tp + fp, 1)
+            recall = tp / max(tp + fn, 1)
+            with open(os.path.join(report_dir, 'anomaly_metrics.json'), 'w', encoding='utf-8') as f:
+                json.dump({
+                    'n': len(y_true), 'tp': tp, 'fp': fp, 'tn': tn, 'fn': fn,
+                    'precision': precision, 'recall': recall,
+                    'f1': 2 * precision * recall / max(precision + recall, 1e-12),
+                    'threshold': thr, 'threshold_protocol': thr_protocol,
+                    'prediction_comparison': 'score > threshold',
+                }, f, indent=2)
+
+        n_valid = int(len(graph_label_array))
+        rep_pr = tp / max(tp + fp, 1)
+        rep_rc = tp / max(tp + fn, 1)
+        rep_f1 = 2 * rep_pr * rep_rc / max(rep_pr + rep_rc, 1e-12)
+        _acc = (tp + tn) / max(tp + fp + tn + fn, 1)
+        if mode in ('all', 'anomaly'):
+            print("\n故障预警: 100% 已完成测试。")
+            print("=" * 8 + " 评估结果(故障预警) " + "=" * 8)
+            print(f"有效评估样本数: {n_valid}  (阈值协议: {thr_protocol}, thr={thr:.4f})")
+            print(f"混淆矩阵 - TP: {tp}, FP: {fp}, FN: {fn}, TN: {tn}")
+            print(f"Accuracy(准确率): {_acc:.4f}  Precision(精确率): {rep_pr:.4f}  Recall(召回率): {rep_rc:.4f}")
+            print(f"F1值: {rep_f1:.4f}")
+
+        if mode == 'anomaly':
+            return  # 仅故障预警模式，到此结束
 
         # Build RCA trace list according to filter mode ('gt'/'pred'/'all')
         rca_filter_mode = str(getattr(getattr(config, 'RCA', None), 'rca_filter', 'gt'))

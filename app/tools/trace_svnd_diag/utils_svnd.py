@@ -104,6 +104,23 @@ class TraceDataset(Dataset):
         if isinstance(ctx, list) and len(ctx)>0:
             g.ndata["ctx"] = torch.tensor(ctx, dtype=torch.float).repeat(n,1)
 
+        # host_state（可选）：每节点一个宿主机状态向量（兼容不同指标数维度）
+        try:
+            hs_rows = []
+            ok = True
+            for nd in r["nodes"]:
+                v = nd.get("host_state", None)
+                if v is None or not isinstance(v, list):
+                    ok = False
+                    break
+                hs_rows.append(v)
+            if ok and hs_rows:
+                hs = torch.tensor(hs_rows, dtype=torch.float)
+                if hs.dim() == 2 and hs.size(0) == n:
+                    g.ndata["host_state"] = hs
+        except Exception:
+            pass
+
         # labels
         y_bin  = int(r.get("y_bin", 0))
         y_c3   = int(r.get("y_c3",  0))

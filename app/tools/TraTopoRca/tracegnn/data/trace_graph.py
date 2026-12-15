@@ -611,12 +611,40 @@ def df_to_trace_graphs(df: pd.DataFrame,
                 root_count += 1
                 # print(f"Found root node: span_id={nd.node.node_id}, parent_id={parent_id}")
                 # 将 root_cause 与 fault_category 安静转换为整型ID，无法转换则置 0
-                def _to_int_or_zero(v):
+                def _to_root_cause_id(v):
+                    """
+                    RootCause 在不同数据里可能是：
+                    - 服务故障：service_id（数字）或 service_name（如 'inventory'）
+                    - 节点故障：host_name/NodeName（如 'cn-hongkong.10.0.2.35' 或 'aiops-k8s-01'）
+                    先尝试数字解析，再基于 id_manager 既有映射做 name -> id（不额外 assign，避免污染词表）。
+                    """
                     try:
                         if isinstance(v, (int, float)):
                             return int(v)
-                        s = str(v) if v is not None else ''
-                        return int(float(s)) if s.replace('.', '', 1).isdigit() else 0
+                        s = (str(v) if v is not None else '').strip()
+                        if not s:
+                            return 0
+                        sl = s.lower()
+                        if sl in ('nan', 'none', 'null'):
+                            return 0
+                        if sl.replace('.', '', 1).isdigit():
+                            return int(float(sl))
+                        if id_manager is not None:
+                            try:
+                                hid = id_manager.host_id.get(s)
+                                if hid is None and sl == 'nan':
+                                    hid = id_manager.host_id.get('.nan')
+                                if hid is not None:
+                                    return int(hid)
+                            except Exception:
+                                pass
+                            try:
+                                sid = id_manager.service_id.get(sl)
+                                if sid is not None:
+                                    return int(sid)
+                            except Exception:
+                                pass
+                        return 0
                     except Exception:
                         return 0
 
@@ -641,7 +669,7 @@ def df_to_trace_graphs(df: pd.DataFrame,
                     except Exception:
                         return 0
 
-                root_cause_id = _to_int_or_zero(info['root_cause'])
+                root_cause_id = _to_root_cause_id(info['root_cause'])
                 fault_category_id = _to_fault_category_id(info['fault_category'])
                 
                 trace_graphs.append(TraceGraph(
